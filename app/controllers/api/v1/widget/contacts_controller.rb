@@ -23,6 +23,7 @@ class Api::V1::Widget::ContactsController < Api::V1::Widget::BaseController
     @contact_inbox.update(hmac_verified: true) if should_verify_hmac?
 
     identify_contact(contact)
+    reuse_existing_session
   end
 
   # TODO : clean up this with proper routes delete contacts/custom_attributes
@@ -45,6 +46,44 @@ class Api::V1::Widget::ContactsController < Api::V1::Widget::BaseController
 
   def a_different_contact?
     @contact.identifier.present? && @contact.identifier != permitted_params[:identifier]
+  end
+
+  # The widget's cookie is third-party on the host site, so browsers partition or drop it and a
+  # returning visitor arrives as a brand new session even though setUser resolves them to the
+  # contact they already are. Each session carries its own pubsub_token and its own conversation
+  # scope, so the visitor loses their history and an agent replying on the earlier conversation
+  # broadcasts to a token nobody is listening on any more.
+  #
+  # Hand them back the session they already have on this inbox. Chatwoot does this for verified
+  # contacts by fanning out across hmac_verified sessions; this is the same intent for a contact
+  # identified without a hash, which is the only thing a site that cannot sign its ids can offer.
+  def reuse_existing_session
+    return if @contact.blank? || @contact.identifier.blank?
+    # Never strand a conversation that already belongs to the session in hand.
+    return if @contact_inbox.blank? || @contact_inbox.conversations.exists?
+
+    existing = previous_session_for_contact
+    return if existing.blank?
+
+    @contact_inbox = existing
+    @widget_auth_token = ::Widget::TokenService.new(
+      payload: { source_id: existing.source_id, inbox_id: @web_widget.inbox.id }
+    ).generate_token
+  end
+
+  # The session holding their most recent conversation, so the history they are handed back is the
+  # one they last used. Falls back to their first session when none of them has a conversation yet.
+  def previous_session_for_contact
+    candidates = @contact.contact_inboxes
+                         .where(inbox_id: @web_widget.inbox.id)
+                         .where.not(id: @contact_inbox.id)
+    return if candidates.empty?
+
+    with_conversation = candidates
+                        .joins(:conversations)
+                        .order('conversations.last_activity_at DESC NULLS LAST')
+                        .first
+    with_conversation || candidates.order(:created_at).first
   end
 
   # The plain update endpoint is also used for anonymous prechat updates
